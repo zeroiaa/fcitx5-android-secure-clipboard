@@ -72,6 +72,20 @@ jobs:
             done
           fi
 
+
+      - name: Download librime-lua thirdparty Lua dependency
+        run: |
+          if [ -f app/src/main/jni/librime-lua/action-install.sh ]; then
+            echo ">>> Running librime-lua action-install.sh"
+            (cd app/src/main/jni/librime-lua && bash action-install.sh) || true
+          fi
+          if [ -f app/src/main/jni/librime/plugins/lua/action-install.sh ]; then
+            echo ">>> Running librime/plugins/lua action-install.sh"
+            (cd app/src/main/jni/librime/plugins/lua && bash action-install.sh) || true
+          fi
+          ls -la app/src/main/jni/librime-lua-deps 2>/dev/null || true
+          ls -la app/src/main/jni/librime-lua/thirdparty 2>/dev/null || true
+
       - name: Verify MNN submodule
         # 推理后端已改为源码内嵌的 MNN 子模块（不再下载预编译的 ONNX Runtime）
         run: |
