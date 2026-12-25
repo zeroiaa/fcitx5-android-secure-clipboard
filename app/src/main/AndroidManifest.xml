@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    
+    <application
+        android:name=".XimeApplication"
+        android:allowBackup="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Xime"
+        tools:targetApi="31">
+
+        <!-- GPU 推理：MNN 的 OpenCL 后端运行时 dlopen 厂商的 libOpenCL.so。
+             /vendor/lib64 不在应用的默认命名空间里，必须声明 uses-native-library
+             （Android 12+ 生效；required=false，没有该库的设备照常安装并回落 CPU）。 -->
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="false" />
+
+        <!-- 主Activity -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Xime">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- 接收其他应用分享的 .yaml / .zip 文件 -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+        
+        <!-- 输入法服务 -->
+        <service
+            android:name=".service.XimeInputMethodService"
+            android:exported="true"
+            android:label="@string/ime_service_label"
+            android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/method" />
+        </service>
+        
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/filepaths" />
+        </provider>
+        
+        <!-- AI 模型推理服务（独立进程，crash 不影响 IME） -->
+        <service
+            android:name=".service.InferenceService"
+            android:exported="false"
+            android:process=":inference" />
+        
+        <!-- 离线语音识别服务（独立进程，模型推理不占用输入法进程内存） -->
+        <service
+            android:name=".service.AsrInferenceService"
+            android:exported="false"
+            android:process=":asr" />
+
+        <!-- xipm dev 插件热安装入口（debug/release 通用，由"插件开发模式"开关门禁）：
+             exported=true 供 adb shell am start 拉起（Android 15 起 shell 无法启动非导出组件）；
+             组件本身无界面、装完即 finish，release 下开关关闭时不读 path、不安装 -->
+        <activity
+            android:name=".plugin.DevPluginInstallActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+    </application>
+
+</manifest>
