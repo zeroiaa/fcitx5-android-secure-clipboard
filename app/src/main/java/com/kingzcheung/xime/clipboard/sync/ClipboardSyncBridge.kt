@@ -4,6 +4,7 @@ import android.util.Log
 import com.kingzcheung.xime.clipboard.ClipboardImageStore
 import com.kingzcheung.xime.clipboard.ClipboardItem
 import com.kingzcheung.xime.clipboard.ClipboardManager
+import com.kingzcheung.xime.clipboard.SecureClipboardStore
 import com.kingzcheung.xime.plugin.core.api.ClipboardProfile
 import com.kingzcheung.xime.plugin.core.api.ClipboardSyncPlugin
 import kotlinx.coroutines.CoroutineScope
@@ -142,6 +143,12 @@ class ClipboardSyncBridge(
                     return@onEach
                 }
                 if (item.text.isBlank()) return@onEach
+                if (SecureClipboardStore.looksSensitive(item.text) ||
+                    clipboardManager.secureStore.isKnownSecret(item.text)
+                ) {
+                    Log.d(TAG, "Sensitive clip blocked from sync")
+                    return@onEach
+                }
                 val hash = ClipboardProfile.sha256Hex(item.text.toByteArray(Charsets.UTF_8))
                 if (hash == selfWritten) {
                     Log.d(TAG, "Echo suppressed (self-written)")
@@ -182,6 +189,10 @@ class ClipboardSyncBridge(
     fun pushCurrent() {
         if (!running) return
         scope.launch {
+            if (clipboardManager.isCurrentClipSensitive()) {
+                Log.d(TAG, "Current clip is sensitive, skip pushCurrent")
+                return@launch
+            }
             val text = clipboardManager.getCurrentClipboardText() ?: return@launch
             if (text.isBlank()) return@launch
             val hash = ClipboardProfile.sha256Hex(text.toByteArray(Charsets.UTF_8))

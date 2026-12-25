@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PersistableBundle
 import android.util.Log
 import android.widget.Toast
 import androidx.core.content.FileProvider
@@ -98,6 +99,10 @@ class ClipboardManager private constructor(private val context: Context) {
 
     private val androidClipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as AndroidClipboardManager
 
+    /** 独立双通道安全剪贴板（AES-256-GCM 加密，物理隔离于 Room 普通表与同步/插件通道）。 */
+    val secureStore = SecureClipboardStore(context)
+    val secureItems: StateFlow<List<SecureClipboardItem>> get() = secureStore.items
+
     /** 图片文件存储（内容寻址：`files/clipboard_images/<sha256>.<ext>`）。 */
     private val imageStore = ClipboardImageStore(ClipboardImageStore.rootDirOf(context.filesDir))
 
@@ -174,6 +179,17 @@ class ClipboardManager private constructor(private val context: Context) {
                     else -> null
                 }
                 if (!text.isNullOrEmpty()) {
+                    val sysSensitive = isSensitiveClip(description)
+                    if (sysSensitive || SecureClipboardStore.looksSensitive(text)) {
+                        val src = if (sysSensitive) {
+                            SecureClipboardItem.SOURCE_SYSTEM_SENSITIVE
+                        } else {
+                            SecureClipboardItem.SOURCE_HEURISTIC
+                        }
+                        secureStore.add(text, source = src)
+                        Log.d(TAG, "Sensitive clip routed to secure channel ($src)")
+                        return
+                    }
                     addItem(text)
                     return
                 }
@@ -664,6 +680,11 @@ class ClipboardManager private constructor(private val context: Context) {
 
     fun addItem(text: String) {
         if (text.isBlank()) return
+        if (SecureClipboardStore.looksSensitive(text)) {
+            secureStore.add(text, source = SecureClipboardItem.SOURCE_HEURISTIC)
+            Log.d(TAG, "addItem routed sensitive text to secure channel")
+            return
+        }
         scope.launch {
             dao.upsertAndTrim(text, System.currentTimeMillis(), MAX_ITEMS)
             _clipboardChanged.emit(
@@ -709,6 +730,7 @@ class ClipboardManager private constructor(private val context: Context) {
             if (removed > 0) Log.d(TAG, "Clipboard clear: removed $removed orphan image file(s)")
             // 历史已清空，系统剪贴板若仍指向本应用文件也不再需要保护
             clearSelfClipboardImage()
+            secureStore.clearAll()
         }
     }
 
@@ -789,6 +811,44 @@ class ClipboardManager private constructor(private val context: Context) {
         return if (clipData != null && clipData.itemCount > 0) {
             clipData.getItemAt(0).text?.toString()
         } else null
+    }
+
+    /** 判断当前系统剪贴板是否为敏感内容（API 33+ 标记 / 规则命中 / 存在于安全通道中）。 */
+    fun isCurrentClipSensitive(): Boolean {
+        val descSensitive = try {
+            SecureClipboardStore.isSystemSensitive(androidClipboardManager.primaryClipDescription)
+        } catch (_: Exception) {
+            false
+        }
+        if (descSensitive) return true
+        val current = try {
+            getCurrentClipboardText()
+        } catch (_: Exception) {
+            null
+        }
+        return SecureClipboardStore.looksSensitive(current) || secureStore.isKnownSecret(current)
+    }
+
+    /** 写入系统剪贴板并附加 API 33+ 敏感标记（避免系统预览与普通历史采集）。 */
+    fun copySecureToSystemClipboard(text: String) {
+        secureStore.add(text, source = SecureClipboardItem.SOURCE_MANUAL)
+        val clip = ClipData.newPlainText("xime_secure_clipboard", text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        androidClipboardManager.setPrimaryClip(clip)
+    }
+
+    /** 立即清空安全剪贴板通道。 */
+    fun clearSecureClipboard() {
+        secureStore.clearAll()
+    }
+
+    /** 清理已过期的安全剪贴板条目。 */
+    fun purgeExpiredSecureItems() {
+        secureStore.purgeExpired()
     }
 
     /**

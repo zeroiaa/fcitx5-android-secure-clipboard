@@ -14,6 +14,10 @@ class ClipboardHostApiImpl(context: Context) : ClipboardHostApi {
 
     override fun getText(): String? {
         return try {
+            // 安全剪贴板/敏感内容绝不暴露给 JS 插件
+            if (clipboardManager.isCurrentClipSensitive()) {
+                return null
+            }
             clipboardManager.getCurrentClipboardText()?.takeIf { it.isNotEmpty() }
         } catch (_: Exception) {
             null
