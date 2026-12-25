@@ -57,6 +57,7 @@ jobs:
           
       - name: Populate empty submodules from .gitmodules
         run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
           if [ -f .gitmodules ]; then
             git config -f .gitmodules --get-regexp '^submodule\..*\.path$' | while read -r key path; do
               name="${key#submodule.}"
