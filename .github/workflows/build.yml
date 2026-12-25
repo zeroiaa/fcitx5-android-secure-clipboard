@@ -55,6 +55,22 @@ jobs:
           cmake --version | head -1
           ninja --version
           
+      - name: Populate empty submodules from .gitmodules
+        run: |
+          if [ -f .gitmodules ]; then
+            git config -f .gitmodules --get-regexp '^submodule\..*\.path$' | while read -r key path; do
+              name="${key#submodule.}"
+              name="${name%.path}"
+              url="$(git config -f .gitmodules --get "submodule.${name}.url")"
+              if [ -n "$url" ] && [ -z "$(ls -A "$path" 2>/dev/null)" ]; then
+                echo ">>> Cloning missing submodule: $path ($url)"
+                rm -rf "$path"
+                mkdir -p "$(dirname "$path")"
+                git clone --depth 1 --recursive "$url" "$path"
+              fi
+            done
+          fi
+
       - name: Verify MNN submodule
         # 推理后端已改为源码内嵌的 MNN 子模块（不再下载预编译的 ONNX Runtime）
         run: |
