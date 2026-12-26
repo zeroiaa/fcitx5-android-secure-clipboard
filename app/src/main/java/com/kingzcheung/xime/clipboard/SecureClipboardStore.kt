@@ -21,18 +21,22 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * 安全剪贴板条目（仅存放在独立加密通道中，绝不进入普通 Room 表、同步插件或 JS 插件）。
+ * 私密安全剪贴板条目：
+ * - 仅存放在输入法独立 AES-256-GCM 加密文件中
+ * - 绝不进入普通 Room 表、同步插件（WebDAV/S3/P2P/ximed）或 JS 插件
+ * - 默认无过期时间、无数量上限（受手机剩余存储空间限制）
  */
 data class SecureClipboardItem(
     val id: String = UUID.randomUUID().toString(),
     val text: String,
     val createdAt: Long = System.currentTimeMillis(),
-    val expiresAt: Long = createdAt + SecureClipboardStore.DEFAULT_TTL_MS,
-    val source: String = SOURCE_HEURISTIC,
+    /** 0 表示永久保留（不自动过期）。 */
+    val expiresAt: Long = 0L,
+    val source: String = SOURCE_TAKEOVER,
 ) {
-    val isExpired: Boolean get() = System.currentTimeMillis() >= expiresAt
+    val isExpired: Boolean get() = expiresAt > 0L && System.currentTimeMillis() >= expiresAt
 
-    /** 脱敏预览（UI 未显式解锁时显示，避免旁窥）。 */
+    /** 脱敏预览（防止旁窥）。 */
     fun maskedPreview(): String {
         val len = text.length
         return when {
@@ -43,6 +47,7 @@ data class SecureClipboardItem(
     }
 
     companion object {
+        const val SOURCE_TAKEOVER = "takeover"
         const val SOURCE_SYSTEM_SENSITIVE = "system_sensitive"
         const val SOURCE_HEURISTIC = "heuristic"
         const val SOURCE_MANUAL = "manual"
@@ -50,11 +55,11 @@ data class SecureClipboardItem(
 }
 
 /**
- * 独立双通道安全剪贴板存储：
- * - 使用 Android Keystore AES-256-GCM 静态加密，落盘到 `files/secure_clipboard.enc`
+ * 独立双通道私密安全剪贴板存储（超大容量 / 永久保留 / 自动清空系统剪贴板）：
+ * - 使用 Android Keystore AES-256-GCM 加密，存储于 `files/secure_clipboard.enc`
  * - 与普通 `clipboard_entries` Room 表物理隔离（零数据库迁移风险）
- * - 默认 5 分钟自动过期、最多保留 20 条
- * - 提供敏感内容检测（API 33+ `EXTRA_IS_SENSITIVE` + 常见密钥/令牌/验证码规则）
+ * - 默认 `ttlMs = 0L`（永久保留）、`maxItems = Int.MAX_VALUE`（无硬性条数上限）
+ * - 提供「私密接管模式」开关：开启后复制文本自动转入私密库并立即清空系统剪贴板
  */
 class SecureClipboardStore(
     context: Context,
@@ -69,29 +74,27 @@ class SecureClipboardStore(
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
         private const val VAULT_FILENAME = "secure_clipboard.enc"
+        private const val PREFS_NAME = "secure_clipboard_prefs"
+        private const val KEY_TAKEOVER_ENABLED = "takeover_clear_system_enabled"
+        private const val KEY_MASK_PREVIEW = "mask_preview_enabled"
 
-        const val DEFAULT_TTL_MS = 5 * 60 * 1000L
-        const val DEFAULT_MAX_ITEMS = 20
+        /** 默认 0L = 永久保留，不自动清空。 */
+        const val DEFAULT_TTL_MS = 0L
+        /** 默认不设条数上限（仅受设备存储空间限制）。 */
+        const val DEFAULT_MAX_ITEMS = Int.MAX_VALUE
 
-        // 常见高敏感密钥/令牌正则（避免误伤普通短句）
         private val SECRET_PATTERNS = listOf(
-            // PEM 私钥
             Regex("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
-            // GitHub / OpenAI / Google / Slack 等常见 API Token
             Regex("\\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\\b"),
             Regex("\\bgithub_pat_[A-Za-z0-9_]{20,}\\b"),
             Regex("\\bsk-[A-Za-z0-9_-]{20,}\\b"),
             Regex("\\bAIza[0-9A-Za-z_-]{30,}\\b"),
-            // JWT
             Regex("\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b"),
-            // Bearer Token
             Regex("(?i)\\bBearer\\s+[A-Za-z0-9._-]{20,}"),
-            // 明确带有验证码/密码上下文的短文本
             Regex("(?i)(验证码|校验码|动态码|otp|verification code|one[- ]time).{0,12}\\d{4,8}"),
             Regex("(?i)(password|passwd|secret|api[_-]?key|access[_-]?token)\\s*[:=]\\s*\\S{6,}"),
         )
 
-        /** API 33+ 系统敏感剪贴板标记判定。 */
         fun isSystemSensitive(description: ClipDescription?): Boolean {
             if (description == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
                 return false
@@ -103,7 +106,6 @@ class SecureClipboardStore(
             }
         }
 
-        /** 基于特征规则的敏感文本判定。 */
         fun looksSensitive(text: String?): Boolean {
             if (text.isNullOrBlank()) return false
             return SECRET_PATTERNS.any { it.containsMatchIn(text) }
@@ -112,8 +114,18 @@ class SecureClipboardStore(
 
     private val lock = Any()
     private val vaultFile = File(context.filesDir, VAULT_FILENAME)
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
     private val _items = MutableStateFlow<List<SecureClipboardItem>>(emptyList())
     val items: StateFlow<List<SecureClipboardItem>> = _items.asStateFlow()
+
+    /** 是否开启「私密接管模式」：复制后写入私密库并立即清空系统剪贴板（默认开启）。 */
+    private val _takeoverEnabled = MutableStateFlow(prefs.getBoolean(KEY_TAKEOVER_ENABLED, true))
+    val takeoverEnabled: StateFlow<Boolean> = _takeoverEnabled.asStateFlow()
+
+    /** 是否默认脱敏隐藏预览文字。 */
+    private val _maskPreview = MutableStateFlow(prefs.getBoolean(KEY_MASK_PREVIEW, false))
+    val maskPreview: StateFlow<Boolean> = _maskPreview.asStateFlow()
 
     init {
         if (persistEncrypted) {
@@ -122,22 +134,35 @@ class SecureClipboardStore(
         purgeExpired()
     }
 
-    /** 写入一条安全剪贴板记录（去重并置顶，超过上限淘汰最旧）。 */
+    fun isTakeoverModeEnabled(): Boolean = _takeoverEnabled.value
+
+    fun setTakeoverModeEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_TAKEOVER_ENABLED, enabled).apply()
+        _takeoverEnabled.value = enabled
+    }
+
+    fun setMaskPreview(masked: Boolean) {
+        prefs.edit().putBoolean(KEY_MASK_PREVIEW, masked).apply()
+        _maskPreview.value = masked
+    }
+
+    /** 写入一条私密剪贴板记录（去重并置顶，默认永久保留、无数量上限）。 */
     fun add(
         text: String,
-        source: String = SecureClipboardItem.SOURCE_HEURISTIC,
+        source: String = SecureClipboardItem.SOURCE_TAKEOVER,
         customTtlMs: Long = ttlMs,
     ) {
-        if (text.isBlank()) return
+        if (text.isEmpty()) return
         synchronized(lock) {
             val now = System.currentTimeMillis()
+            val expiresAt = if (customTtlMs > 0L) now + customTtlMs else 0L
             val alive = _items.value.filter { !it.isExpired && it.text != text }.toMutableList()
             alive.add(
                 0,
                 SecureClipboardItem(
                     text = text,
                     createdAt = now,
-                    expiresAt = now + customTtlMs.coerceAtLeast(10_000L),
+                    expiresAt = expiresAt,
                     source = source,
                 )
             )
@@ -147,7 +172,6 @@ class SecureClipboardStore(
         }
     }
 
-    /** 删除指定安全条目。 */
     fun remove(id: String) {
         synchronized(lock) {
             val updated = _items.value.filter { it.id != id && !it.isExpired }
@@ -156,7 +180,6 @@ class SecureClipboardStore(
         }
     }
 
-    /** 立即清空安全通道（内存 + 加密文件）。 */
     fun clearAll() {
         synchronized(lock) {
             _items.value = emptyList()
@@ -166,7 +189,6 @@ class SecureClipboardStore(
         }
     }
 
-    /** 清理已过期条目。 */
     fun purgeExpired() {
         synchronized(lock) {
             val current = _items.value
@@ -178,12 +200,13 @@ class SecureClipboardStore(
         }
     }
 
-    /** 判断指定文本当前是否仍在安全通道有效期内。 */
     fun isKnownSecret(text: String?): Boolean {
-        if (text.isNullOrBlank()) return false
+        if (text.isNullOrEmpty()) return false
         purgeExpired()
         return _items.value.any { it.text == text }
     }
+
+    fun vaultSizeBytes(): Long = if (vaultFile.exists()) vaultFile.length() else 0L
 
     private fun getOrCreateKey(): SecretKey {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
@@ -228,7 +251,7 @@ class SecureClipboardStore(
             val ciphertext = cipher.doFinal(plaintext)
 
             val payload = JSONObject().apply {
-                put("v", 1)
+                put("v", 2)
                 put("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
                 put("ct", Base64.encodeToString(ciphertext, Base64.NO_WRAP))
             }.toString()
@@ -260,19 +283,19 @@ class SecureClipboardStore(
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
                 val expiresAt = obj.optLong("expiresAt", 0L)
-                if (expiresAt > now) {
+                if (expiresAt == 0L || expiresAt > now) {
                     restored.add(
                         SecureClipboardItem(
                             id = obj.optString("id", UUID.randomUUID().toString()),
                             text = obj.getString("text"),
                             createdAt = obj.optLong("createdAt", now),
                             expiresAt = expiresAt,
-                            source = obj.optString("source", SecureClipboardItem.SOURCE_HEURISTIC),
+                            source = obj.optString("source", SecureClipboardItem.SOURCE_TAKEOVER),
                         )
                     )
                 }
             }
-            _items.value = restored.take(maxItems)
+            _items.value = if (restored.size > maxItems) restored.take(maxItems) else restored
         } catch (e: Exception) {
             Log.w(TAG, "Failed to decrypt secure clipboard vault, wiping corrupted file", e)
             runCatching { vaultFile.delete() }

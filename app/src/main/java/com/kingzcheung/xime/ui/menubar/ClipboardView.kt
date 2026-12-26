@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material.icons.twotone.Image
@@ -44,6 +45,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,6 +56,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -65,6 +68,8 @@ import coil.compose.AsyncImage
 import com.kingzcheung.xime.R
 import com.kingzcheung.xime.clipboard.ClipboardDragSender
 import com.kingzcheung.xime.clipboard.ClipboardItem
+import com.kingzcheung.xime.clipboard.ClipboardManager
+import com.kingzcheung.xime.clipboard.SecureClipboardItem
 import com.kingzcheung.xime.clipboard.clipboardLongPressDrag
 import com.kingzcheung.xime.i18n.tr
 import com.kingzcheung.xime.ui.CLIPBOARD_CARD_MAX_PX
@@ -118,6 +123,12 @@ fun ClipboardView(
     var isMultiSelect by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var showClearConfirm by remember { mutableStateOf(false) }
+    val secureContext = LocalContext.current
+    val secureClipManager = remember { ClipboardManager.getInstance(secureContext) }
+    val secureItems by secureClipManager.secureItems.collectAsState()
+    val takeoverEnabled by secureClipManager.secureStore.takeoverEnabled.collectAsState()
+    val maskPreview by secureClipManager.secureStore.maskPreview.collectAsState()
+    var showSecureTab by remember { mutableStateOf(false) }
     // 长按菜单浮层里的预览卡片发起拖拽时，需要宿主 View 调 startDragAndDrop
     val view = LocalView.current
 
@@ -177,16 +188,16 @@ fun ClipboardView(
                         modifier = Modifier
                             .fillMaxHeight()
                             .clip(RoundedCornerShape(11.dp))
-                            .background(if (selectedTab == 0) accentColor else Color.Transparent)
-                            .clickable { onClipboardTabChange?.invoke(0) }
+                            .background(if (!showSecureTab && selectedTab == 0) accentColor else Color.Transparent)
+                            .clickable { showSecureTab = false; onClipboardTabChange?.invoke(0) }
                             .padding(horizontal = 12.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = tr(R.string.s_jiantieban),
-                            color = if (selectedTab == 0) Color.White else textColor,
+                            color = if (!showSecureTab && selectedTab == 0) Color.White else textColor,
                             fontSize = 11.sp,
-                            fontWeight = if (selectedTab == 0) FontWeight.Medium else FontWeight.Normal
+                            fontWeight = if (!showSecureTab && selectedTab == 0) FontWeight.Medium else FontWeight.Normal
                         )
                     }
 
@@ -194,16 +205,33 @@ fun ClipboardView(
                         modifier = Modifier
                             .fillMaxHeight()
                             .clip(RoundedCornerShape(11.dp))
-                            .background(if (selectedTab == 1) accentColor else Color.Transparent)
-                            .clickable { onClipboardTabChange?.invoke(1) }
+                            .background(if (!showSecureTab && selectedTab == 1) accentColor else Color.Transparent)
+                            .clickable { showSecureTab = false; onClipboardTabChange?.invoke(1) }
                             .padding(horizontal = 12.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = tr(R.string.s_kuaijiefasong),
-                            color = if (selectedTab == 1) Color.White else textColor,
+                            color = if (!showSecureTab && selectedTab == 1) Color.White else textColor,
                             fontSize = 11.sp,
-                            fontWeight = if (selectedTab == 1) FontWeight.Medium else FontWeight.Normal
+                            fontWeight = if (!showSecureTab && selectedTab == 1) FontWeight.Medium else FontWeight.Normal
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(if (showSecureTab) accentColor else Color.Transparent)
+                            .clickable { showSecureTab = true }
+                            .padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (secureItems.isEmpty()) "安全" else "安全(${secureItems.size})",
+                            color = if (showSecureTab) Color.White else textColor,
+                            fontSize = 11.sp,
+                            fontWeight = if (showSecureTab) FontWeight.Medium else FontWeight.Normal
                         )
                     }
                 }
@@ -211,7 +239,7 @@ fun ClipboardView(
 
             Spacer(modifier = Modifier.weight(1f))
 
-            if (selectedTab == 0) {
+            if (!showSecureTab && selectedTab == 0) {
                 if (isMultiSelect) {
                     Box(
                         modifier = Modifier
@@ -268,7 +296,24 @@ fun ClipboardView(
                 }
             }
 
-            if (selectedTab == 1 && onQuickSendAddClick != null) {
+            if (showSecureTab && secureItems.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(iconButtonContainer)
+                        .clickable { secureClipManager.clearSecureClipboard() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DeleteSweep,
+                        contentDescription = "清空安全剪贴板",
+                        tint = accentColor,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            if (!showSecureTab && selectedTab == 1 && onQuickSendAddClick != null) {
                 Box(
                     modifier = Modifier
                         .size(28.dp)
@@ -287,6 +332,36 @@ fun ClipboardView(
             }
         }
 
+        if (showSecureTab) {
+            SecureClipboardTabContent(
+                items = secureItems,
+                takeoverEnabled = takeoverEnabled,
+                maskPreview = maskPreview,
+                itemBgColor = itemBgColor,
+                textColor = textColor,
+                subTextColor = subTextColor,
+                accentColor = accentColor,
+                onToggleTakeover = {
+                    secureClipManager.secureStore.setTakeoverModeEnabled(!takeoverEnabled)
+                },
+                onToggleMask = {
+                    secureClipManager.secureStore.setMaskPreview(!maskPreview)
+                },
+                onPullAndClearSystem = {
+                    secureClipManager.moveCurrentSystemClipToSecure()
+                },
+                onSelectText = { text ->
+                    // 直接上屏，绝不写回系统剪贴板
+                    (onQuickSendSelect ?: onSelectItem).invoke(text)
+                },
+                onRemoveItem = { id ->
+                    secureClipManager.secureStore.remove(id)
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            )
+        } else {
         val pagerState = rememberPagerState(
             initialPage = selectedTab,
             pageCount = { 2 }
@@ -348,6 +423,7 @@ fun ClipboardView(
                     }
                 )
             }
+        }
         }
 
         if (isMultiSelect) {
@@ -1069,5 +1145,146 @@ fun LongPressMenuItem(
             softWrap = false,
             overflow = TextOverflow.Ellipsis
         )
+    }
+}
+
+
+@Composable
+private fun SecureClipboardTabContent(
+    items: List<SecureClipboardItem>,
+    takeoverEnabled: Boolean,
+    maskPreview: Boolean,
+    itemBgColor: Color,
+    textColor: Color,
+    subTextColor: Color,
+    accentColor: Color,
+    onToggleTakeover: () -> Unit,
+    onToggleMask: () -> Unit,
+    onPullAndClearSystem: () -> Unit,
+    onSelectText: (String) -> Unit,
+    onRemoveItem: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier.padding(horizontal = 8.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (takeoverEnabled) accentColor else itemBgColor)
+                    .clickable(onClick = onToggleTakeover)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (takeoverEnabled) "接管中(清空系统)" else "接管已关",
+                    color = if (takeoverEnabled) Color.White else textColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(itemBgColor)
+                    .clickable(onClick = onPullAndClearSystem)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "吸入并清空",
+                    color = accentColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+            Spacer(modifier = Modifier.weight(1f))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(itemBgColor)
+                    .clickable(onClick = onToggleMask)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (maskPreview) "显示" else "遮罩",
+                    color = subTextColor,
+                    fontSize = 11.sp
+                )
+            }
+        }
+
+        if (items.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = null,
+                        tint = subTextColor.copy(alpha = 0.6f),
+                        modifier = Modifier.size(32.dp)
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = if (takeoverEnabled) {
+                            "私密库已接管（无限容量 · AES 加密）\n复制任意内容后将自动移入此处并清空系统剪贴板"
+                        } else {
+                            "私密库为空，可点击上方「接管中」或「吸入并清空」"
+                        },
+                        color = subTextColor,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(2),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                itemsIndexed(items, key = { _, it -> it.id }) { _, entry ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(itemBgColor)
+                            .clickable { onSelectText(entry.text) }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (maskPreview) entry.maskedPreview() else entry.text,
+                            color = textColor,
+                            fontSize = 13.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "删除",
+                            tint = subTextColor,
+                            modifier = Modifier
+                                .size(16.dp)
+                                .clickable { onRemoveItem(entry.id) }
+                        )
+                    }
+                }
+            }
+        }
     }
 }

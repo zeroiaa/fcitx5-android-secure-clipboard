@@ -143,10 +143,11 @@ class ClipboardSyncBridge(
                     return@onEach
                 }
                 if (item.text.isBlank()) return@onEach
-                if (SecureClipboardStore.looksSensitive(item.text) ||
+                if (clipboardManager.secureStore.isTakeoverModeEnabled() ||
+                    SecureClipboardStore.looksSensitive(item.text) ||
                     clipboardManager.secureStore.isKnownSecret(item.text)
                 ) {
-                    Log.d(TAG, "Sensitive clip blocked from sync")
+                    Log.d(TAG, "Secure/sensitive clip blocked from sync")
                     return@onEach
                 }
                 val hash = ClipboardProfile.sha256Hex(item.text.toByteArray(Charsets.UTF_8))
@@ -190,7 +191,7 @@ class ClipboardSyncBridge(
         if (!running) return
         scope.launch {
             if (clipboardManager.isCurrentClipSensitive()) {
-                Log.d(TAG, "Current clip is sensitive, skip pushCurrent")
+                Log.d(TAG, "Current clip is sensitive/takeover, skip pushCurrent")
                 return@launch
             }
             val text = clipboardManager.getCurrentClipboardText() ?: return@launch

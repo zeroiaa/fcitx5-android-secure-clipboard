@@ -35,6 +35,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -81,6 +82,8 @@ fun ClipboardSettingsContent(
     var sensitiveCaptureEnabled by remember {
         mutableStateOf(SettingsPreferences.isClipboardSensitiveCaptureEnabled(context))
     }
+    val takeoverEnabled by clipboardManager.secureStore.takeoverEnabled.collectAsState()
+    val secureItems by clipboardManager.secureItems.collectAsState()
     var maxMb by remember {
         mutableFloatStateOf(SettingsPreferences.getClipboardImageMaxMb(context).toFloat())
     }
@@ -185,6 +188,20 @@ fun ClipboardSettingsContent(
                             modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
                         )
                     }
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 56.dp),
+                        thickness = 0.5.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                    )
+                    SettingsToggleItem(
+                        icon = Icons.TwoTone.Lock,
+                        title = "私密接管剪贴板（清空系统 + 无限容量）",
+                        subtitle = "已存 ${secureItems.size} 条 · 开启后复制内容仅保存在输入法加密库并立即清空系统剪贴板，不参与同步与插件读取",
+                        checked = takeoverEnabled,
+                        onCheckedChange = { checked ->
+                            clipboardManager.secureStore.setTakeoverModeEnabled(checked)
+                        }
+                    )
                 }
             )
 

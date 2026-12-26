@@ -99,9 +99,13 @@ class ClipboardManager private constructor(private val context: Context) {
 
     private val androidClipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as AndroidClipboardManager
 
-    /** 独立双通道安全剪贴板（AES-256-GCM 加密，物理隔离于 Room 普通表与同步/插件通道）。 */
+    /** 独立双通道私密安全剪贴板（AES-256-GCM 加密，无容量/时长上限，可自动清空系统剪贴板）。 */
     val secureStore = SecureClipboardStore(context)
     val secureItems: StateFlow<List<SecureClipboardItem>> get() = secureStore.items
+
+    /** 防止清空系统剪贴板触发回调重入。 */
+    @Volatile
+    private var suppressNextEmptyClip = false
 
     /** 图片文件存储（内容寻址：`files/clipboard_images/<sha256>.<ext>`）。 */
     private val imageStore = ClipboardImageStore(ClipboardImageStore.rootDirOf(context.filesDir))
@@ -141,8 +145,9 @@ class ClipboardManager private constructor(private val context: Context) {
             if (clipData != null && clipData.itemCount > 0) {
                 val description = clipData.description
 
-                // 敏感剪贴板（密码等，API 33+ 系统标记）默认不入库，设置页可开
-                if (isSensitiveClip(description) &&
+                // 私密接管/敏感剪贴板：先存入输入法加密私密库，再立即清空系统剪贴板（其他 App 读不到）
+                val sysSensitive = isSensitiveClip(description)
+                if (sysSensitive && !secureStore.isTakeoverModeEnabled() &&
                     !SettingsPreferences.isClipboardSensitiveCaptureEnabled(context)
                 ) {
                     Log.d(TAG, "Sensitive clip ignored (setting off)")
@@ -179,20 +184,27 @@ class ClipboardManager private constructor(private val context: Context) {
                     else -> null
                 }
                 if (!text.isNullOrEmpty()) {
-                    val sysSensitive = isSensitiveClip(description)
-                    if (sysSensitive || SecureClipboardStore.looksSensitive(text)) {
-                        val src = if (sysSensitive) {
-                            SecureClipboardItem.SOURCE_SYSTEM_SENSITIVE
-                        } else {
-                            SecureClipboardItem.SOURCE_HEURISTIC
+                    val takeover = secureStore.isTakeoverModeEnabled()
+                    val heuristic = SecureClipboardStore.looksSensitive(text)
+                    if (takeover || sysSensitive || heuristic) {
+                        val src = when {
+                            sysSensitive -> SecureClipboardItem.SOURCE_SYSTEM_SENSITIVE
+                            takeover -> SecureClipboardItem.SOURCE_TAKEOVER
+                            else -> SecureClipboardItem.SOURCE_HEURISTIC
                         }
                         secureStore.add(text, source = src)
-                        Log.d(TAG, "Sensitive clip routed to secure channel ($src)")
+                        // 核心行为：写入输入法私密库后立即清空系统剪贴板，外部应用读到为空
+                        clearSystemClipboard()
+                        Log.d(TAG, "Clip captured to secure vault & system clipboard cleared ($src)")
                         return
                     }
                     addItem(text)
                     return
                 }
+            }
+            if (suppressNextEmptyClip) {
+                suppressNextEmptyClip = false
+                return
             }
             if (retries > 0) {
                 Handler(Looper.getMainLooper()).postDelayed({ readClipboard(retries - 1) }, 100L)
@@ -680,9 +692,14 @@ class ClipboardManager private constructor(private val context: Context) {
 
     fun addItem(text: String) {
         if (text.isBlank()) return
-        if (SecureClipboardStore.looksSensitive(text)) {
-            secureStore.add(text, source = SecureClipboardItem.SOURCE_HEURISTIC)
-            Log.d(TAG, "addItem routed sensitive text to secure channel")
+        if (secureStore.isTakeoverModeEnabled() || SecureClipboardStore.looksSensitive(text)) {
+            val src = if (secureStore.isTakeoverModeEnabled()) {
+                SecureClipboardItem.SOURCE_TAKEOVER
+            } else {
+                SecureClipboardItem.SOURCE_HEURISTIC
+            }
+            secureStore.add(text, source = src)
+            Log.d(TAG, "addItem routed to secure channel ($src)")
             return
         }
         scope.launch {
@@ -813,8 +830,38 @@ class ClipboardManager private constructor(private val context: Context) {
         } else null
     }
 
-    /** 判断当前系统剪贴板是否为敏感内容（API 33+ 标记 / 规则命中 / 存在于安全通道中）。 */
+    /** 立即清空系统剪贴板（让其他应用读不到刚才复制的内容）。 */
+    fun clearSystemClipboard() {
+        try {
+            suppressNextEmptyClip = true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                androidClipboardManager.clearPrimaryClip()
+            } else {
+                androidClipboardManager.setPrimaryClip(ClipData.newPlainText("", ""))
+            }
+            clearSelfClipboardImage()
+        } catch (e: Exception) {
+            suppressNextEmptyClip = false
+            Log.w(TAG, "Failed to clear system clipboard", e)
+        }
+    }
+
+    /** 手动把当前系统剪贴板文本吸入私密库，并立刻清空系统剪贴板。 */
+    fun moveCurrentSystemClipToSecure(): Boolean {
+        val text = try {
+            getCurrentClipboardText()
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        if (text.isEmpty()) return false
+        secureStore.add(text, source = SecureClipboardItem.SOURCE_MANUAL)
+        clearSystemClipboard()
+        return true
+    }
+
+    /** 判断当前系统剪贴板是否属于敏感/私密内容。 */
     fun isCurrentClipSensitive(): Boolean {
+        if (secureStore.isTakeoverModeEnabled()) return true
         val descSensitive = try {
             SecureClipboardStore.isSystemSensitive(androidClipboardManager.primaryClipDescription)
         } catch (_: Exception) {
@@ -829,7 +876,7 @@ class ClipboardManager private constructor(private val context: Context) {
         return SecureClipboardStore.looksSensitive(current) || secureStore.isKnownSecret(current)
     }
 
-    /** 写入系统剪贴板并附加 API 33+ 敏感标记（避免系统预览与普通历史采集）。 */
+    /** 写入系统剪贴板并附加 API 33+ 敏感标记（仅在明确需要外部粘贴时使用）。 */
     fun copySecureToSystemClipboard(text: String) {
         secureStore.add(text, source = SecureClipboardItem.SOURCE_MANUAL)
         val clip = ClipData.newPlainText("xime_secure_clipboard", text)
@@ -841,12 +888,10 @@ class ClipboardManager private constructor(private val context: Context) {
         androidClipboardManager.setPrimaryClip(clip)
     }
 
-    /** 立即清空安全剪贴板通道。 */
     fun clearSecureClipboard() {
         secureStore.clearAll()
     }
 
-    /** 清理已过期的安全剪贴板条目。 */
     fun purgeExpiredSecureItems() {
         secureStore.purgeExpired()
     }
